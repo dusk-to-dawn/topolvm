@@ -29,6 +29,12 @@ the chart's lvmd DaemonSet does. topolvm-node with `--embed-lvmd` takes the same
 host. An lvmd older than this one takes no lock, so while either side is older, run only one lvmd
 Pod on a node at a time.
 
+When lvmd stops on SIGTERM, it lets the calls in flight finish and then exits. A watch, which
+topolvm-node keeps open for capacity, would never finish: lvmd ends every watch at once with
+`Unavailable` instead. topolvm-node of this version opens its watch again on the next lvmd; an
+older topolvm-node exits and is restarted, as it was when lvmd was killed at the end of its grace
+period.
+
 Snapshots and clones are built inactive under a temporary name, the volume's name followed by
 `.creating-` and 16 hexadecimal digits: created, extended and made read-only as requested, then
 renamed to the volume's name, and activated under it as the last step. On an inactive LV, extending

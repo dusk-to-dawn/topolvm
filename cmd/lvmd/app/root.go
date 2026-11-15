@@ -155,6 +155,9 @@ func subMain(parentCtx context.Context) error {
 						logger.Error(err, "failed to shutdown metrics server")
 					}
 				}
+				// Calls in flight finish; topolvm-node's watch would
+				// last until lvmd is killed, so it ends first.
+				lvmd.EndWatches(vgService)
 				grpcServer.GracefulStop()
 				wg.Wait()
 				return

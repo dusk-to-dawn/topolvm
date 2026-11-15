@@ -13,12 +13,19 @@ import (
 
 	"github.com/topolvm/topolvm/internal/lvmd/command"
 	"github.com/topolvm/topolvm/internal/lvmd/testutils/fakelvm"
+	"github.com/topolvm/topolvm/pkg/lvmd/proto"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/yaml"
 )
 
 const (
 	helperConfigEnv = "TOPOLVM_LVMD_HELPER_CONFIG"
 	testGiB         = uint64(1) << 30
+	vgName          = "fakevg"
+	poolName        = "fakepool"
 )
 
 // TestLVMDProcessHelper runs lvmd with the configuration named by
@@ -100,6 +107,28 @@ func socketInode(sock string) (uint64, bool) {
 	return fi.Sys().(*syscall.Stat_t).Ino, true
 }
 
+// writeConfig writes an lvmd configuration for sock with one thin device
+// class, "thin", in vgName's poolName, and returns its path.
+func writeConfig(t *testing.T, sock string, prefix []string) string {
+	t.Helper()
+	cfg, err := yaml.Marshal(map[string]any{
+		"socket-name":        sock,
+		"lvm-command-prefix": prefix,
+		"device-classes": []map[string]any{{
+			"name": "thin", "volume-group": vgName, "default": true, "type": "thin",
+			"thin-pool": map[string]any{"name": poolName, "overprovision-ratio": 2.0},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(sock), "lvmd.yaml")
+	if err := os.WriteFile(path, cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -115,7 +144,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // DaemonSets on one node would during a hand-over. The second must not sweep
 // or serve anything until the first has exited.
 func TestOneLVMDPerSocket(t *testing.T) {
-	const vgName, poolName = "fakevg", "fakepool"
 	leftover := func(n string) string { return n + ".creating-0123456789abcdef" }
 	var prefix []string
 	f := fakelvm.Start(t, fakelvm.State{
@@ -141,23 +169,8 @@ func TestOneLVMDPerSocket(t *testing.T) {
 		return false
 	}
 
-	dir := t.TempDir()
-	sock := filepath.Join(dir, "lvmd.sock")
-	cfg, err := yaml.Marshal(map[string]any{
-		"socket-name":        sock,
-		"lvm-command-prefix": prefix,
-		"device-classes": []map[string]any{{
-			"name": "thin", "volume-group": vgName, "default": true, "type": "thin",
-			"thin-pool": map[string]any{"name": poolName, "overprovision-ratio": 2.0},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "lvmd.yaml")
-	if err := os.WriteFile(cfgPath, cfg, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	sock := filepath.Join(t.TempDir(), "lvmd.sock")
+	cfgPath := writeConfig(t, sock, prefix)
 
 	first := startLVMD(t, cfgPath)
 	waitFor(t, "the first lvmd to serve", func() bool { _, ok := socketInode(sock); return ok })
@@ -216,4 +229,101 @@ func TestOneLVMDPerSocket(t *testing.T) {
 		t.Errorf("the second lvmd did not log taking the lock:\n%s", second.logText(t))
 	}
 	second.stop(t)
+}
+
+// TestStopEndsWatchesAndLetsCallsFinish stops lvmd, as kubelet does, while
+// topolvm-node watches it and a creation is in flight. The watch must end at
+// once with Unavailable, the creation must still finish, and lvmd must exit as
+// soon as it has: the graceful stop used to wait for the watch until lvmd was
+// killed at the end of its grace period.
+func TestStopEndsWatchesAndLetsCallsFinish(t *testing.T) {
+	var prefix []string
+	f := fakelvm.Start(t, fakelvm.State{
+		VGs: []*fakelvm.VG{{
+			Name: vgName,
+			Size: 100 * testGiB,
+			Free: 60 * testGiB,
+			LVs:  []*fakelvm.LV{{Name: poolName, Size: 40 * testGiB, IsPool: true}},
+		}},
+		NextMinor: 200,
+	}, fakelvm.Options{}, func() []string { return nil }, func(p []string) { prefix = p })
+	f.Pause(t, "lvcreate")
+	sock := filepath.Join(t.TempDir(), "lvmd.sock")
+	p := startLVMD(t, writeConfig(t, sock, prefix))
+	waitFor(t, "lvmd to serve", func() bool { _, ok := socketInode(sock); return ok })
+
+	conn, err := grpc.NewClient("unix:"+sock, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	watch, err := proto.NewVGServiceClient(conn).Watch(ctx, &proto.Empty{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watch.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	created := make(chan error, 1)
+	go func() {
+		_, err := proto.NewLVServiceClient(conn).CreateLV(ctx, &proto.CreateLVRequest{
+			Name: "volume", DeviceClass: "thin", SizeBytes: int64(testGiB),
+		})
+		created <- err
+	}()
+	f.WaitPaused(t)
+
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	stopped := time.Now()
+	watchEnded := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := watch.Recv(); err != nil {
+				watchEnded <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-watchEnded:
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "lvmd is stopping") {
+			t.Errorf("the watch ended with %v, want Unavailable because lvmd is stopping", err)
+		}
+		t.Logf("the watch ended %v after SIGTERM", time.Since(stopped).Round(time.Millisecond))
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the watch did not end after SIGTERM:\n%s", p.logText(t))
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- p.cmd.Wait() }()
+	select {
+	case err := <-exited:
+		t.Fatalf("lvmd exited with a creation in flight: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	f.Resume(t)
+	resumed := time.Now()
+	select {
+	case err := <-created:
+		if err != nil {
+			t.Errorf("the creation in flight failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the creation in flight did not finish")
+	}
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("lvmd exited with %v:\n%s", err, p.logText(t))
+		}
+		if took := time.Since(resumed); took > 2*time.Second {
+			t.Errorf("lvmd exited %v after its last call could finish, want within 2s", took)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("lvmd did not exit after its last call finished:\n%s", p.logText(t))
+	}
 }

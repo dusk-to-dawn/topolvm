@@ -268,3 +268,66 @@ func TestWatchCoalescesReports(t *testing.T) {
 		t.Errorf("%d full reports ran at once, want 1", peak)
 	}
 }
+
+// TestEndWatches checks what lvmd does to watches when it stops: an open
+// watch ends with Unavailable without waiting for its client, a watch waiting
+// out the report interval ends too, and a watch opened later ends at once,
+// before taking any report.
+func TestEndWatches(t *testing.T) {
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	f := startFakeLVMD(t, fakelvm.Options{})
+	interval := watchMinInterval
+	watchMinInterval = time.Minute
+	t.Cleanup(func() { watchMinInterval = interval })
+
+	watch := func() chan error {
+		reports := make(chan struct{}, 10)
+		done := make(chan error, 1)
+		go func() { done <- f.vg.Watch(&proto.Empty{}, &mockWatchServer{ctx: ctx, ch: reports}) }()
+		select {
+		case <-reports:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no first report")
+		}
+		return done
+	}
+	waiting := watch()
+	// This watch's next report waits out the minute.
+	f.lv.(*lvService).notify()
+	time.Sleep(50 * time.Millisecond)
+	idle := watch()
+
+	EndWatches(f.vg)
+	for name, done := range map[string]chan error{"idle": idle, "waiting": waiting} {
+		select {
+		case err := <-done:
+			if status.Code(err) != codes.Unavailable {
+				t.Errorf("the %s watch ended with %v, want Unavailable", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("the %s watch did not end", name)
+		}
+	}
+
+	f.lvm.Reset(t)
+	reports := make(chan struct{}, 1)
+	err := f.vg.Watch(&proto.Empty{}, &mockWatchServer{ctx: ctx, ch: reports})
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("a watch opened after EndWatches ended with %v, want Unavailable", err)
+	}
+	if len(reports) != 0 || len(f.lvm.SubCommands(t)) != 0 {
+		t.Errorf("a watch opened after EndWatches sent %d reports and ran %v", len(reports), f.lvm.SubCommands(t))
+	}
+	svc := f.vg.(*vgService)
+	svc.mu.Lock()
+	if n := len(svc.watchers); n != 0 {
+		t.Errorf("%d watchers left", n)
+	}
+	svc.mu.Unlock()
+	// Calls other than watches are served as before.
+	if _, err := f.vg.GetLVList(ctx, &proto.GetLVListRequest{DeviceClass: fakeThinDC}); err != nil {
+		t.Errorf("GetLVList after EndWatches: %v", err)
+	}
+	EndWatches(f.vg)
+}

@@ -23,11 +23,18 @@ var watchMinInterval = time.Second
 // minutes.
 var leftoverSweepInterval = 5 * time.Minute
 
+// errStopping ends every watch once lvmd stops. It is Unavailable, as the
+// end of the connection would be, so that a topolvm-node that does not open
+// its watch again exits as it did when lvmd was killed, rather than taking
+// the end of the stream for the end of its work.
+var errStopping = status.Error(codes.Unavailable, "lvmd is stopping")
+
 // NewVGService creates a VGServiceServer
 func NewVGService(manager *DeviceClassManager) (proto.VGServiceServer, func()) {
 	svc := &vgService{
 		dcManager: manager,
 		watchers:  make(map[int]chan struct{}),
+		stopping:  make(chan struct{}),
 		// lvmd sweeps when it starts.
 		lastSweep: time.Now(),
 	}
@@ -47,6 +54,21 @@ type vgService struct {
 	// sweepMu protects lastSweep.
 	sweepMu   sync.Mutex
 	lastSweep time.Time
+
+	// stopping is closed by EndWatches.
+	stopping chan struct{}
+	stopOnce sync.Once
+}
+
+// EndWatches ends every watch of svc, a VGServiceServer made by
+// NewVGService, with Unavailable, and every watch opened after it at once.
+// lvmd calls it when it stops: a watch lasts as long as its client, so a
+// graceful stop would otherwise wait for topolvm-node's watch until lvmd is
+// killed. Other calls are not affected; they still finish.
+func EndWatches(svc proto.VGServiceServer) {
+	if s, ok := svc.(*vgService); ok {
+		s.stopOnce.Do(func() { close(s.stopping) })
+	}
 }
 
 // sweepIfDue removes leftover snapshot builds, using vgs, if the last sweep
@@ -253,6 +275,11 @@ func (s *vgService) notifyWatchers() {
 }
 
 func (s *vgService) Watch(_ *proto.Empty, server proto.VGService_WatchServer) error {
+	select {
+	case <-s.stopping:
+		return errStopping
+	default:
+	}
 	ch := make(chan struct{}, 1)
 	num := s.addWatcher(ch)
 	defer s.removeWatcher(num)
@@ -273,11 +300,15 @@ func (s *vgService) Watch(_ *proto.Empty, server proto.VGService_WatchServer) er
 		select {
 		case <-server.Context().Done():
 			return server.Context().Err()
+		case <-s.stopping:
+			return errStopping
 		case <-ch:
 			if wait := time.Until(lastSent.Add(watchMinInterval)); wait > 0 {
 				select {
 				case <-server.Context().Done():
 					return server.Context().Err()
+				case <-s.stopping:
+					return errStopping
 				case <-time.After(wait):
 				}
 			}
