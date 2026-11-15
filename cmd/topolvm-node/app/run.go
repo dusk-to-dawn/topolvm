@@ -23,7 +23,6 @@ import (
 	"github.com/topolvm/topolvm/pkg/lvmd"
 	"github.com/topolvm/topolvm/pkg/lvmd/proto"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -137,10 +136,12 @@ func subMain(ctx context.Context) error {
 			config.lvmd.LvcreateOptionClasses,
 		)
 	} else {
-		conn, err := grpc.NewClient(
-			"unix:"+config.lvmdSocket,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
+		// lvmd's Pod may start after this one: its socket is not there yet,
+		// or is left over from an lvmd that was killed.
+		if err := waitForLVMD(ctx, config.lvmdSocket); err != nil {
+			return err
+		}
+		conn, err := dialLVMD(config.lvmdSocket)
 		if err != nil {
 			return err
 		}

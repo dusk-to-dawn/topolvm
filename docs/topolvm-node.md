@@ -95,6 +95,12 @@ for each device-class and `capacity.topolvm.io/00default` annotation
 for the default device-class to the corresponding `Node` resource of the running node.
 The value is the free storage capacity reported by `LVMd` in bytes.
 
+`topolvm-node` takes these values from a watch on `LVMd`. When `LVMd` runs as its own
+process, `topolvm-node` waits at start until `LVMd`'s socket accepts a connection, and opens
+the watch again when it ends because `LVMd` stopped, as it does on every restart of `LVMd`. It
+tries once a second, logging each try, and gives up after 60 seconds without `LVMd`: it then
+exits, so that a missing `LVMd` shows as a crash loop.
+
 It also adds `topolvm.io/node` finalizer to the `Node`.
 The finalizer will be processed by [`topolvm-controller`](./topolvm-controller.md)
 to clean up PVCs and associated Pods bound to the node.

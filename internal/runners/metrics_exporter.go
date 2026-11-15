@@ -2,8 +2,11 @@ package runners
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/topolvm/topolvm"
@@ -34,6 +37,15 @@ const (
 )
 
 var meLogger = ctrl.Log.WithName("runners").WithName("metrics_exporter")
+
+// While lvmd restarts, its watch ends. The exporter opens it again every
+// watchRetryInterval, and gives up when it has not received a report for
+// watchRetryTimeout since the watch ended, so that a missing lvmd still
+// makes topolvm-node exit.
+var (
+	watchRetryInterval = time.Second
+	watchRetryTimeout  = 60 * time.Second
+)
 
 // NodeMetrics is a set of metrics of a TopoLVM Node.
 type NodeMetrics struct {
@@ -190,11 +202,62 @@ func (m *metricsExporter) Start(ctx context.Context) error {
 		}
 	}()
 
+	return m.watch(ctx, metricsCh)
+}
+
+// watch keeps lvmd's watch open and applies its reports, until ctx is done or
+// the node is being deleted. When the watch ends because lvmd went away, as
+// it does whenever lvmd restarts, it opens it again; it returns an error when
+// that has not worked for watchRetryTimeout, or on any other error.
+func (m *metricsExporter) watch(ctx context.Context, ch chan<- NodeMetrics) error {
+	var lostAt time.Time
+	attempt := 0
+	for {
+		received, err := m.watchOnce(ctx, ch)
+		switch {
+		case ctx.Err() != nil, err == nil:
+			return nil
+		case !lvmdWentAway(err):
+			return err
+		}
+		if received || lostAt.IsZero() {
+			lostAt = time.Now()
+			attempt = 0
+		}
+		attempt++
+		if time.Since(lostAt) >= watchRetryTimeout {
+			return fmt.Errorf("lvmd's watch did not open again within %v: %w", watchRetryTimeout, err)
+		}
+		meLogger.Info("lvmd's watch ended, opening it again", "attempt", attempt, "error", err.Error())
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(watchRetryInterval):
+		}
+	}
+}
+
+// lvmdWentAway tells whether err ended a watch because lvmd stopped or could
+// not be reached, rather than because of a fault.
+func lvmdWentAway(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Canceled:
+		return true
+	}
+	return false
+}
+
+// watchOnce opens one watch and applies its reports until it ends. It tells
+// whether it received any report.
+func (m *metricsExporter) watchOnce(ctx context.Context, ch chan<- NodeMetrics) (bool, error) {
 	wc, err := m.vgService.Watch(ctx, &proto.Empty{})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return m.updateNode(ctx, wc, metricsCh)
+	return m.updateNode(ctx, wc, ch)
 }
 
 // NeedLeaderElection implements controller-runtime's manager.LeaderElectionRunnable.
@@ -202,18 +265,14 @@ func (m *metricsExporter) NeedLeaderElection() bool {
 	return false
 }
 
-func (m *metricsExporter) updateNode(ctx context.Context, wc proto.VGService_WatchClient, ch chan<- NodeMetrics) error {
+func (m *metricsExporter) updateNode(ctx context.Context, wc proto.VGService_WatchClient, ch chan<- NodeMetrics) (bool, error) {
+	received := false
 	for {
 		res, err := wc.Recv()
-		switch {
-		case err == io.EOF:
-			return nil
-		case status.Code(err) == codes.Canceled:
-			return nil
-		case err == nil:
-		default:
-			return err
+		if err != nil {
+			return received, err
 		}
+		received = true
 
 		for _, item := range res.Items {
 			if item.ThinPool != nil {
@@ -241,7 +300,7 @@ func (m *metricsExporter) updateNode(ctx context.Context, wc proto.VGService_Wat
 
 		nodeMetadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Node"))
 		if err := m.client.Get(ctx, types.NamespacedName{Name: m.nodeName}, &nodeMetadata); err != nil {
-			return err
+			return received, err
 		}
 
 		if nodeMetadata.DeletionTimestamp != nil {
@@ -263,9 +322,9 @@ func (m *metricsExporter) updateNode(ctx context.Context, wc proto.VGService_Wat
 			nodeMetadata2.Annotations[topolvm.GetCapacityKeyPrefix()+item.DeviceClass] = strconv.FormatUint(freeSize, 10)
 		}
 		if err := m.client.Patch(ctx, nodeMetadata2, client.MergeFrom(&nodeMetadata)); err != nil {
-			return err
+			return received, err
 		}
 	}
 
-	return nil
+	return received, nil
 }
