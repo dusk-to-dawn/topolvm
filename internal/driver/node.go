@@ -199,6 +199,39 @@ func toReadOnlyMountOption(readOnly bool) []string {
 	return map[bool][]string{true: {"ro"}, false: nil}[readOnly]
 }
 
+// isReadOnlyMount tells whether mount options make a mount read-only: the
+// last of "ro" and "rw" among them is "ro", as for mount(8). Options may be
+// given one by one or joined with commas.
+func isReadOnlyMount(mountOptions []string) bool {
+	readOnly := false
+	for _, opts := range mountOptions {
+		for _, o := range strings.Split(opts, ",") {
+			switch o {
+			case "ro":
+				readOnly = true
+			case "rw":
+				readOnly = false
+			}
+		}
+	}
+	return readOnly
+}
+
+// chmodMountedRoot makes the root of a filesystem just mounted at target
+// writable by every user, with the setgid bit. A read-only mount is left as
+// it is: chmod cannot change it, and failing the publish only made the
+// kubelet retry and find the target mounted. A read-write publish of the
+// same volume, to its own target, still makes the change.
+func chmodMountedRoot(target string, mountOptions []string) error {
+	if isReadOnlyMount(mountOptions) {
+		return nil
+	}
+	if err := os.Chmod(target, 0777|os.ModeSetgid); err != nil {
+		return status.Errorf(codes.Internal, "chmod 2777 failed: target=%s, error=%v", target, err)
+	}
+	return nil
+}
+
 func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVolumeRequest, lv *proto.LogicalVolume) error {
 	// Check request
 	mountOption := req.GetVolumeCapability().GetMount()
@@ -247,8 +280,8 @@ func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVol
 		if err := mountFunc(lv.GetPath(), req.GetTargetPath(), mountOption.FsType, mountOptions); err != nil {
 			return status.Errorf(codes.Internal, "mount failed: volume=%s, error=%v", req.GetVolumeId(), err)
 		}
-		if err := os.Chmod(req.GetTargetPath(), 0777|os.ModeSetgid); err != nil {
-			return status.Errorf(codes.Internal, "chmod 2777 failed: target=%s, error=%v", req.GetTargetPath(), err)
+		if err := chmodMountedRoot(req.GetTargetPath(), mountOptions); err != nil {
+			return err
 		}
 	}
 
