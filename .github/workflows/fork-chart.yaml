@@ -96,6 +96,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
           REGISTRY: ${{ steps.version.outputs.registry }}
+        # shell: bash runs the step with pipefail, so a failed helm push fails
+        # it, not only a failed tee; the default shell has no pipefail.
+        shell: bash
         run: |
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           helm push "/tmp/chart/topolvm-${VERSION}.tgz" "${REGISTRY}" 2>&1 | tee /tmp/push.log
