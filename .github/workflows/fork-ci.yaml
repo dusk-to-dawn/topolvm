@@ -134,7 +134,10 @@ jobs:
       - run: make check-uncommitted
       - run: make groupname-test
       # lint, then every unit test, as root so that the real-LVM tests run.
+      # shell: bash runs the step with pipefail, so it fails when make fails,
+      # not only when tee does; the default shell has no pipefail.
       - run: sudo make test 2>&1 | tee /tmp/unit-test.log
+        shell: bash
       - name: "Report the device-mapper suspends of the snapshot steps"
         if: ${{ !cancelled() }}
         run: |
